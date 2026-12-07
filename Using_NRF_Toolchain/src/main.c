@@ -1,3 +1,9 @@
+
+#include <zephyr/bluetooth/conn.h> // connection callbacks
+#include <zephyr/bluetooth/hci.h>  // BT_HCI_ERR_* reason codes
+#include <string.h>                // memcpy
+
+
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/sensor.h> // something tells me its need to read the onboard temp sensor
@@ -50,16 +56,79 @@ BT_GATT_SERVICE_DEFINE(ess_svc,
                        // A very simple description of the Characterstic
                        BT_GATT_CUD("nRF52840-DK die temperature - Varun's remote sensing demo", BT_GATT_PERM_READ), );
 
+/* Service Data: ESS UUID (0x181A, little-endian) + temperature (int16, 0.01 C, little-endian) */
+static uint8_t svc_data[8] = { BT_UUID_16_ENCODE(BT_UUID_ESS_VAL), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
 /* Advertising packet: Flags + 16-bit ESS UUID */
 static const struct bt_data ad[] = {
     BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
     BT_DATA_BYTES(BT_DATA_UUID16_ALL, BT_UUID_16_ENCODE(BT_UUID_ESS_VAL)),
+
+    BT_DATA(BT_DATA_SVC_DATA16, svc_data, sizeof(svc_data)),   // now we're sending the temperature as well via the broadcast packet
+
+    BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+
 };
 
+
+#define ADV_NORMAL BT_LE_ADV_CONN_FAST_1                                   // connectable, fast
+#define ADV_BEACON BT_LE_ADV_PARAM(BT_LE_ADV_OPT_NONE, 3200, 3200, NULL)   // beacon, every 2 s
+static struct bt_conn *current_conn;                                         // who's connected
+
 /* Scan response packet: Device Name */
-static const struct bt_data sd[] = {
-    BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+//static const struct bt_data sd[] = {
+//    BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+//};
+
+
+
+// (Re)start advertising with the parameters for the current mode.
+// Runs on the system work queue: at boot, after a disconnect, and on a mode switch.
+static void advertise(struct k_work *work)
+{
+    bt_le_adv_stop();   // harmless if not advertising
+    int err = bt_le_adv_start(low_power ? ADV_BEACON : ADV_NORMAL,
+                              ad, ARRAY_SIZE(ad), NULL, 0);
+    if (err && !low_power) {
+        printk("Advertising failed to start (err %d)\n", err);
+    }
+}
+static K_WORK_DEFINE(advertise_work, advertise);
+
+static void connected(struct bt_conn *conn, uint8_t err)
+{
+    if (err) {
+        return;
+    }
+    current_conn = bt_conn_ref(conn);   // keep a handle so LE mode can disconnect it
+    if (!low_power) {
+        printk("Connected\n");
+    }
+}
+
+static void disconnected(struct bt_conn *conn, uint8_t reason)
+{
+    if (current_conn) {
+        bt_conn_unref(current_conn);
+        current_conn = NULL;
+    }
+    if (!low_power) {
+        printk("Disconnected (reason 0x%02x)\n", reason);
+    }
+}
+
+// The connection object is free again -> advertise again (in whichever mode we're in)
+static void recycled(void)
+{
+    k_work_submit(&advertise_work);
+}
+
+BT_CONN_CB_DEFINE(conn_callbacks) = {
+    .connected    = connected,
+    .disconnected = disconnected,
+    .recycled     = recycled,
 };
+
 
 // Struct for onboard temp sensor on the NRF dk board
 const struct device *Temp_Sensor_Device_ptr = DEVICE_DT_GET_ANY(nordic_nrf_temp);
@@ -190,6 +259,8 @@ static void debounce3_done(struct k_work *work)
     { // still held down -> a real press
         low_power = !low_power;
 
+        //so we're not just toggling the low_power flag, we're to disable all the other GPIOs for
+        // the low_power mode to be respected. 
         if (low_power)
         {
             printk("Entering low-power mode\n");
@@ -203,12 +274,22 @@ gpio_pin_set_dt(&led1, 0);
 gpio_pin_set_dt(&led2, 0);
 gpio_pin_set_dt(&led3, 0);
             pm_device_action_run(console, PM_DEVICE_ACTION_SUSPEND);
+
+        if (current_conn) {
+            bt_conn_disconnect(current_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);  // drop the laptop
+        } else {
+            k_work_submit(&advertise_work);                                       // beacon now
+        }
+
         }
         else
         {
             pm_device_action_run(console, PM_DEVICE_ACTION_RESUME);
             k_timer_start(&led_timer, K_MSEC(speed), K_MSEC(speed));
             set_control_buttons(true); // buttons 1-3 back
+
+            k_work_submit(&advertise_work);   // back to connectable
+
             printk("Back to USB mode\n");
         }
     }
@@ -286,11 +367,13 @@ int main(void)
     }
 
     // bluetooth was ready but advertisment across 3 channels failed due to some reason
-    if (bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd)) != 0)
-    {
-        printk("Advertising failed to start\n");
-        return -1;
-    }
+  //  if (bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd)) != 0)
+  //  {
+  //      printk("Advertising failed to start\n");
+  //      return -1;
+  //  }
+
+    k_work_submit(&advertise_work);   // start advertising (normal mode)
 
     // all OK, advertisment is progress
     printk("Advertising as %s\n", CONFIG_BT_DEVICE_NAME);
@@ -317,6 +400,15 @@ int main(void)
            if (!low_power){ printk("Die Temp: %d.%02d C\n", temp.val1, temp.val2 / 10000);}
 
             current_temp = sys_cpu_to_le16((int16_t)(temp.val1 * 100 + temp.val2 / 10000));
+    memcpy(&svc_data[2], &current_temp, sizeof(current_temp));    // copy into the box
+    
+    uint32_t uptime_s = sys_cpu_to_le32(k_uptime_get_32() / 1000);   // seconds since boot
+memcpy(&svc_data[4], &uptime_s, sizeof(uptime_s));
+
+    
+    bt_le_adv_update_data(ad, ARRAY_SIZE(ad), NULL, 0);           // send the fresh box
+     
+
 
             if (notify_enabled)
             {
@@ -347,7 +439,8 @@ int main(void)
         //           state = (state > 0b00000001) ? (state >> 1) : 0b00001000; // 8,4,2,1,8,...
         //       }
 
-        k_msleep(1000);
+        // k_msleep(1000);
+        k_msleep(low_power ? 2000 : 1000);   
     }
 
     return 0;
